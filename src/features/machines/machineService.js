@@ -1,6 +1,13 @@
-import apiClient from '../../services/api';
+import * as XLSX from 'xlsx';
+import machinesSeed from '../../data/machines.json';
+import {
+  MACHINES_STORAGE_KEY,
+  createLocalError,
+  readLocalCollection,
+  writeLocalCollection,
+} from '../../utils/localDb';
 
-export const MACHINES_STORAGE_KEY = 'sanko_gosei_machines_v5';
+export { MACHINES_STORAGE_KEY };
 
 export const EQUIPMENT_TYPES = [
   'Injection Moulding Machine',
@@ -58,7 +65,7 @@ export const getRegisterColumns = (equipmentType = 'All') => {
 // (status, load, uptime, runningHours, lastMaintenance, lastUpdated).
 // IMM-01..IMM-12 keep their IDs/names because other modules reference them.
 // ---------------------------------------------------------------------------
-export const initialMachines = [];
+export const initialMachines = machinesSeed;
 
 export const normalizeMachine = (m) => {
   if (!m || typeof m !== 'object') return null;
@@ -419,125 +426,400 @@ const buildMachinePayload = (payload = {}) => ({
   ApproxCostInr: toFloatOrNull(payload.ApproxCostInr ?? payload.approxCost),
 });
 
-// Backend API methods for Machine Master (/api/machines)
+const formatMachineTimestamp = () => {
+  const now = new Date();
+  return now.toLocaleString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+};
+
+const getStoredMachines = () => {
+  const raw = readLocalCollection(MACHINES_STORAGE_KEY, machinesSeed);
+  return Array.isArray(raw) ? raw : [];
+};
+
+const saveStoredMachines = (machines) => {
+  writeLocalCollection(MACHINES_STORAGE_KEY, machines);
+};
+
+const generateMachineId = (existingMachines, equipmentType = '') => {
+  const prefixMap = {
+    'Injection Moulding Machine': 'IMM',
+    'Twin Loader': 'TL',
+    'Hot Air Dryer': 'HAD',
+    'Mold Temperature Controller': 'MTC',
+    Robot: 'ROB',
+    Grinder: 'GRD',
+    Utilities: 'UTL',
+    Assembly: 'ASM',
+  };
+  const prefix = prefixMap[equipmentType] || 'MCH';
+  const existingIds = new Set(existingMachines.map((m) => String(m.id)));
+  let counter = existingMachines.length + 1;
+  while (existingIds.has(`${prefix}-${String(counter).padStart(2, '0')}`)) {
+    counter += 1;
+  }
+  return `${prefix}-${String(counter).padStart(2, '0')}`;
+};
+
+const pickRowValue = (row, keys) => {
+  for (const key of keys) {
+    if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== '') {
+      return String(row[key]).trim();
+    }
+  }
+  const normalizedMap = Object.keys(row).reduce((acc, k) => {
+    acc[k.trim().toLowerCase()] = row[k];
+    return acc;
+  }, {});
+  for (const key of keys) {
+    const found = normalizedMap[key.trim().toLowerCase()];
+    if (found !== undefined && found !== null && String(found).trim() !== '') {
+      return String(found).trim();
+    }
+  }
+  return '';
+};
+
+// LocalStorage-backed methods for Machine Master
 export const machineService = {
   async fetchMachines(params = {}) {
-    const query = new URLSearchParams();
-    const normalizedParams = { ...params };
-    if (
-      normalizedParams.limit !== undefined &&
-      normalizedParams.page_size === undefined
-    ) {
-      normalizedParams.page_size = normalizedParams.limit;
-      delete normalizedParams.limit;
+    const rawList = getStoredMachines();
+    const allNormalized = rawList.map(normalizeMachine).filter(Boolean);
+
+    const uniqueSorted = (arr) =>
+      Array.from(new Set(arr.map((v) => String(v || '').trim()).filter(Boolean))).sort();
+
+    const filters = {
+      main_machines: uniqueSorted(allNormalized.map((m) => m.equipmentType)),
+      categories: uniqueSorted(allNormalized.map((m) => m.category)),
+      makes: uniqueSorted(allNormalized.map((m) => m.make)),
+    };
+
+    let filtered = allNormalized;
+
+    const search = String(params.search || '').trim().toLowerCase();
+    if (search) {
+      filtered = filtered.filter((m) =>
+        [
+          m.id,
+          m.name,
+          m.equipmentType,
+          m.category,
+          m.model,
+          m.make,
+          m.type,
+          m.serialNo,
+          m.line,
+          m.status,
+        ]
+          .filter(Boolean)
+          .some((val) => String(val).toLowerCase().includes(search))
+      );
     }
 
-    Object.entries(normalizedParams).forEach(([key, val]) => {
-      if (val !== undefined && val !== null && String(val).trim() !== '') {
-        query.set(key, String(val).trim());
-      }
-    });
+    const eqType = params.main_machine ?? params.equipmentType;
+    if (eqType && eqType !== 'All') {
+      filtered = filtered.filter(
+        (m) => String(m.equipmentType).toLowerCase() === String(eqType).toLowerCase()
+      );
+    }
 
-    const qs = query.toString();
-    const res = await apiClient.get(`/api/machines${qs ? `?${qs}` : ''}`);
-    const rawMachines = Array.isArray(res)
-      ? res
-      : Array.isArray(res?.machines)
-        ? res.machines
-        : Array.isArray(res?.items)
-          ? res.items
-          : Array.isArray(res?.data)
-            ? res.data
-            : [];
+    if (params.category && params.category !== 'All') {
+      filtered = filtered.filter(
+        (m) => String(m.category).toLowerCase() === String(params.category).toLowerCase()
+      );
+    }
+
+    if (params.make && params.make !== 'All') {
+      filtered = filtered.filter(
+        (m) => String(m.make).toLowerCase() === String(params.make).toLowerCase()
+      );
+    }
+
+    if (params.status && params.status !== 'All') {
+      filtered = filtered.filter(
+        (m) => String(m.status).toLowerCase() === String(params.status).toLowerCase()
+      );
+    }
+
+    const page = Math.max(1, Number(params.page) || 1);
+    const pageSize = Math.max(1, Number(params.page_size ?? params.limit) || 500);
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const start = (page - 1) * pageSize;
+    const paged = filtered.slice(start, start + pageSize);
 
     return {
-      machines: rawMachines.map(normalizeMachine).filter(Boolean),
-      pagination: res?.pagination || {
-        total: res?.total ?? rawMachines.length,
-        page: res?.page ?? 1,
-        page_size: res?.page_size ?? rawMachines.length,
-        total_pages: res?.total_pages ?? 1,
+      machines: paged,
+      pagination: {
+        total,
+        page,
+        page_size: pageSize,
+        total_pages: totalPages,
       },
-      filters: {
-        main_machines: Array.isArray(res?.filters?.main_machines)
-          ? res.filters.main_machines
-          : [],
-        categories: Array.isArray(res?.filters?.categories)
-          ? res.filters.categories
-          : [],
-        makes: Array.isArray(res?.filters?.makes) ? res.filters.makes : [],
-      },
+      filters,
     };
   },
 
   async fetchMachineById(id) {
-    const res = await apiClient.get(`/api/machines/${encodeURIComponent(id)}`);
-    const raw = res?.machine ?? res?.data ?? res;
-    return normalizeMachine(raw);
+    const rawList = getStoredMachines();
+    const matched = rawList.find((m) => String(m.id ?? m.MachineId) === String(id));
+    if (!matched) {
+      throw createLocalError(`Machine "${id}" not found.`, 404);
+    }
+    return normalizeMachine(matched);
   },
 
-  async createMachine(payload) {
-    const res = await apiClient.post('/api/machines', buildMachinePayload(payload));
-    const raw = res?.machine ?? res?.data ?? res;
-    return normalizeMachine(raw);
+  async createMachine(payload = {}) {
+    const rawList = getStoredMachines();
+    const mapped = buildMachinePayload(payload);
+    const equipmentType = mapped.MainMachine || payload.equipmentType || 'Injection Moulding Machine';
+    const id = payload.id ? String(payload.id).trim() : generateMachineId(rawList, equipmentType);
+
+    const newRecord = {
+      id,
+      name: mapped.MachineName,
+      equipmentType,
+      category: mapped.Category || '',
+      machineSrNo: mapped.MachineSrNo || '',
+      sno: mapped.Sno,
+      model: mapped.Model || '',
+      make: mapped.Make || '',
+      type: mapped.Type || '',
+      serialNo: mapped.SerialNo || '',
+      yearOfManufacture: mapped.YearOfManu ? String(mapped.YearOfManu) : '',
+      installationDate: mapped.InstalLDate || '',
+      maxLoad: mapped.MaxConnect || '',
+      approxCost: mapped.ApproxCostInr !== null ? String(mapped.ApproxCostInr) : '',
+      line: payload.line || 'Line A - Automotive',
+      status: payload.status || 'Running',
+      load: payload.load || '0%',
+      uptime: payload.uptime || '100%',
+      runningHours: payload.runningHours || '0 hrs',
+      lastMaintenance: payload.lastMaintenance || '—',
+      remarks: payload.remarks || '',
+      lastUpdated: formatMachineTimestamp(),
+    };
+
+    saveStoredMachines([newRecord, ...rawList]);
+    return normalizeMachine(newRecord);
   },
 
-  async updateMachine(id, payload) {
-    const res = await apiClient.put(
-      `/api/machines/${encodeURIComponent(id)}`,
-      buildMachinePayload(payload)
-    );
-    const raw = res?.machine ?? res?.data ?? res;
-    return normalizeMachine(raw);
+  async updateMachine(id, payload = {}) {
+    const rawList = getStoredMachines();
+    const idx = rawList.findIndex((m) => String(m.id ?? m.MachineId) === String(id));
+    if (idx === -1) {
+      throw createLocalError(`Machine "${id}" not found.`, 404);
+    }
+
+    const existing = rawList[idx];
+    const mapped = buildMachinePayload(payload);
+
+    const updatedRecord = {
+      ...existing,
+      name: mapped.MachineName || existing.name,
+      equipmentType: mapped.MainMachine ?? existing.equipmentType,
+      category: mapped.Category ?? existing.category,
+      machineSrNo: mapped.MachineSrNo ?? existing.machineSrNo,
+      sno: mapped.Sno ?? existing.sno,
+      model: mapped.Model ?? existing.model,
+      make: mapped.Make ?? existing.make,
+      type: mapped.Type ?? existing.type,
+      serialNo: mapped.SerialNo ?? existing.serialNo,
+      yearOfManufacture:
+        mapped.YearOfManu !== null ? String(mapped.YearOfManu) : existing.yearOfManufacture,
+      installationDate: mapped.InstalLDate ?? existing.installationDate,
+      maxLoad: mapped.MaxConnect ?? existing.maxLoad,
+      approxCost:
+        mapped.ApproxCostInr !== null ? String(mapped.ApproxCostInr) : existing.approxCost,
+      line: payload.line !== undefined ? payload.line : existing.line,
+      status: payload.status !== undefined ? payload.status : existing.status,
+      remarks: payload.remarks !== undefined ? payload.remarks : existing.remarks,
+      lastUpdated: formatMachineTimestamp(),
+    };
+
+    const nextList = rawList.map((m, i) => (i === idx ? updatedRecord : m));
+    saveStoredMachines(nextList);
+    return normalizeMachine(updatedRecord);
   },
 
   async updateMachineStatus(id, status) {
-    const res = await apiClient.patch(
-      `/api/machines/${encodeURIComponent(id)}/status`,
-      { status }
-    );
-    const raw = res?.machine ?? res?.data ?? res;
-    return normalizeMachine(raw);
+    const rawList = getStoredMachines();
+    const idx = rawList.findIndex((m) => String(m.id ?? m.MachineId) === String(id));
+    if (idx === -1) {
+      throw createLocalError(`Machine "${id}" not found.`, 404);
+    }
+
+    const updatedRecord = {
+      ...rawList[idx],
+      status,
+      lastUpdated: formatMachineTimestamp(),
+    };
+
+    const nextList = rawList.map((m, i) => (i === idx ? updatedRecord : m));
+    saveStoredMachines(nextList);
+    return normalizeMachine(updatedRecord);
   },
 
   async deactivateMachine(id) {
-    const res = await apiClient.delete(`/api/machines/${encodeURIComponent(id)}`);
-    const raw = res?.machine ?? res?.data ?? null;
-    return raw ? normalizeMachine(raw) : { id };
+    const rawList = getStoredMachines();
+    const exists = rawList.some((m) => String(m.id ?? m.MachineId) === String(id));
+    if (!exists) {
+      throw createLocalError(`Machine "${id}" not found.`, 404);
+    }
+
+    const nextList = rawList.filter((m) => String(m.id ?? m.MachineId) !== String(id));
+    saveStoredMachines(nextList);
+    return { id };
   },
 
-  async uploadMachinesExcel(file, { sheetName, duplicateMode } = {}) {
-    const query = new URLSearchParams();
-    if (sheetName && String(sheetName).trim()) {
-      query.set('sheet_name', String(sheetName).trim());
+  async uploadMachinesExcel(file, { sheetName, duplicateMode = 'skip' } = {}) {
+    if (!file) {
+      throw createLocalError('Please select an Excel file to import.', 400);
     }
-    if (duplicateMode && String(duplicateMode).trim()) {
-      query.set('duplicate_mode', String(duplicateMode).trim());
+
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array' });
+    const targetSheet =
+      sheetName && wb.SheetNames.includes(sheetName)
+        ? sheetName
+        : wb.SheetNames[0];
+
+    if (!targetSheet) {
+      throw createLocalError('No worksheet found in the uploaded Excel file.', 400);
     }
-    const qs = query.toString();
-    const formData = new FormData();
-    formData.append('file', file);
-    return apiClient.post(
-      `/api/machines/upload-excel${qs ? `?${qs}` : ''}`,
-      formData
-    );
+
+    const ws = wb.Sheets[targetSheet];
+    const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+
+    const result = await this.importMachines({
+      sheetName: targetSheet,
+      rows,
+      duplicateMode,
+    });
+
+    return {
+      success: true,
+      message: `Imported ${result.inserted_count} machine(s) from "${targetSheet}".`,
+      sheet_name: targetSheet,
+      total_rows_parsed: rows.length,
+      inserted_count: result.inserted_count,
+      skipped_count: result.skipped_count,
+      detected_main_machines: result.detected_main_machines,
+      warnings: [],
+      errors: [],
+    };
   },
 
   async bulkDeleteMachines(machineIds = []) {
-    return apiClient.post('/api/machines/bulk-delete', {
-      machine_ids: machineIds.map((id) => Number(id) || id),
-    });
+    const idSet = new Set(machineIds.map(String));
+    const rawList = getStoredMachines();
+    const nextList = rawList.filter((m) => !idSet.has(String(m.id ?? m.MachineId)));
+    const deletedCount = rawList.length - nextList.length;
+    saveStoredMachines(nextList);
+
+    return {
+      success: true,
+      deleted_count: deletedCount,
+      message: `${deletedCount} machine(s) deleted.`,
+    };
   },
 
-  async importMachines({ sheetName, rows }) {
-    return apiClient.post('/api/machines/import', { sheetName, rows });
+  async importMachines({ sheetName, rows = [], duplicateMode = 'skip' } = {}) {
+    const rawList = getStoredMachines();
+    const nextList = [...rawList];
+    const detectedTypes = new Set();
+    let insertedCount = 0;
+    let skippedCount = 0;
+
+    rows.forEach((row) => {
+      const name = pickRowValue(row, [
+        'MACHINE NAME',
+        'MACHINE NAME ',
+        'MachineName',
+        'name',
+        'Machine Name',
+      ]);
+      if (!name) {
+        skippedCount += 1;
+        return;
+      }
+
+      const equipmentType =
+        pickRowValue(row, ['MainMachine', 'equipmentType', '_section', 'Equipment Type']) ||
+        'Injection Moulding Machine';
+      detectedTypes.add(equipmentType);
+
+      const serialNo = pickRowValue(row, ['Serial No', 'SerialNo', 'serialNo']);
+      const existingIdx = nextList.findIndex(
+        (m) =>
+          (serialNo && String(m.serialNo || '').toLowerCase() === serialNo.toLowerCase()) ||
+          String(m.name || '').toLowerCase() === name.toLowerCase()
+      );
+
+      if (existingIdx !== -1 && duplicateMode === 'skip') {
+        skippedCount += 1;
+        return;
+      }
+
+      const record = {
+        id:
+          existingIdx !== -1
+            ? nextList[existingIdx].id
+            : generateMachineId(nextList, equipmentType),
+        name,
+        equipmentType,
+        category: pickRowValue(row, ['CATEGORY', 'Category', 'category']),
+        machineSrNo: pickRowValue(row, ['MACHINE SR NO', 'MachineSrNo', 'machineSrNo']),
+        model: pickRowValue(row, ['MODEL', 'Model', 'model']),
+        make: pickRowValue(row, ['MAKE', 'MAKE ', 'Make', 'make']),
+        type: pickRowValue(row, ['TYPE', 'Type', 'type']),
+        serialNo,
+        yearOfManufacture: pickRowValue(row, ['YEAR OF MANU', 'YearOfManu', 'yearOfManufacture']),
+        installationDate: pickRowValue(row, ['INSTALLATION DATE', 'INSTALLATION DATE ', 'InstalLDate', 'installationDate']),
+        maxLoad: pickRowValue(row, ['MAX CONNECTED LOAD', 'MAX CONNECTED LOAD ', 'MaxConnect', 'maxLoad']),
+        approxCost: pickRowValue(row, ['Approx cost (INR In Cr)', 'ApproxCostInr', 'approxCost']),
+        line: pickRowValue(row, ['line', 'Line']) || 'Line A - Automotive',
+        status: pickRowValue(row, ['status', 'Status']) || 'Running',
+        load: '0%',
+        uptime: '100%',
+        runningHours: '0 hrs',
+        lastMaintenance: '—',
+        lastUpdated: formatMachineTimestamp(),
+      };
+
+      if (existingIdx !== -1) {
+        nextList[existingIdx] = { ...nextList[existingIdx], ...record };
+      } else {
+        nextList.unshift(record);
+      }
+      insertedCount += 1;
+    });
+
+    saveStoredMachines(nextList);
+
+    return {
+      success: true,
+      sheet_name: sheetName || '',
+      inserted_count: insertedCount,
+      skipped_count: skippedCount,
+      detected_main_machines: Array.from(detectedTypes),
+    };
   },
 
   getAll() {
-    return [];
+    return getStoredMachines().map(normalizeMachine).filter(Boolean);
   },
 
-  saveAll() {},
+  saveAll(machines) {
+    saveStoredMachines(Array.isArray(machines) ? machines : []);
+  },
 
   getProfileById(id) {
     return machineProfiles[id] || machineProfiles['IMM-01'];
